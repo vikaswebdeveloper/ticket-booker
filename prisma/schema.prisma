@@ -1,0 +1,306 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/// A client (organizer) who hands event details to the owner
+model Client {
+  id                 String    @id @default(cuid())
+  name               String
+  company            String?
+  email              String?
+  phone              String?
+  // Razorpay Route: the client's Linked Account (acc_...) that receives ticket money automatically.
+  // Bank/PAN/KYC details are entered in Razorpay only - never stored here.
+  razorpayAccountId  String?
+  commissionPercent  Float     @default(2) // your platform fee per paid ticket sale (2% default, can differ per client)
+  feeDuePaise        Int       @default(0) // Razorpay fees the client owes (e.g. after cancelling an event); deducted from their next payouts
+  // Read-only client portal (/portal): login ID + password set by the owner
+  portalUsername     String?   @unique
+  portalPasswordHash String?
+  portalActive       Boolean   @default(false)
+  portalTokenVersion Int       @default(0) // bumped on password reset/disable, signs the client out everywhere
+  portalLastLoginAt  DateTime?
+  createdAt          DateTime  @default(now())
+  events             Event[]
+}
+
+model Event {
+  id           String    @id @default(cuid())
+  slug         String    @unique
+  title        String
+  tagline      String?
+  description  String
+  category     String    @default("General")
+  startDate    DateTime
+  endDate      DateTime?
+  venue        String
+  address      String?
+  city         String
+  bannerUrl    String?
+  status       String    @default("DRAFT") // DRAFT | PUBLISHED | CANCELLED
+  cancelledAt  DateTime?
+  cancelReason String?
+
+  // Extra details (all optional - shown on the event page only when filled)
+  ageLimit     String?
+  language     String?
+  dressCode    String?
+  gatesOpen    String?
+  contactEmail String?
+  contactPhone String?
+  terms        String?
+  refundPolicy String?
+  amenities    String          @default("[]") // JSON string[] of amenity keys
+  schedule     String          @default("[]") // JSON {time,title,description}[]
+  lineup       String          @default("[]") // JSON {name,role,imageUrl}[]
+  faqs         String          @default("[]") // JSON {q,a}[]
+  gallery      String          @default("[]") // JSON string[] of image URLs
+  clientId     String
+  client       Client          @relation(fields: [clientId], references: [id])
+  ticketTypes  TicketType[]
+  bookings     Booking[]
+  tickets      Ticket[]
+  scanners     ScannerUser[]
+  coupons      Coupon[]
+  waitlist     WaitlistEntry[]
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+  broadcasts   Broadcast[]
+}
+
+model TicketType {
+  id          String          @id @default(cuid())
+  eventId     String
+  event       Event           @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+  price       Int // in rupees
+  quantity    Int
+  sold        Int             @default(0)
+  sortOrder   Int             @default(0)
+  salesStart  DateTime? // ticket can be bought from (optional)
+  salesEnd    DateTime? // ...until (optional) e.g. Early Bird ends
+  bookings    Booking[]
+  items       BookingItem[]
+  tickets     Ticket[]
+  waitlist    WaitlistEntry[]
+}
+
+model Booking {
+  id               String          @id // long random id (also the secret link to the tickets page)
+  eventId          String
+  event            Event           @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  ticketTypeId     String? // legacy single-type bookings (new bookings use items)
+  ticketType       TicketType?     @relation(fields: [ticketTypeId], references: [id], onDelete: Cascade)
+  items            BookingItem[]
+  subtotal         Int             @default(0) // rupees before discount
+  discount         Int             @default(0) // rupees off via coupon
+  couponId         String?
+  coupon           Coupon?         @relation(fields: [couponId], references: [id], onDelete: SetNull)
+  couponCode       String?
+  name             String
+  email            String
+  phone            String?
+  quantity         Int // total number of tickets
+  total            Int // rupees, paid by the guest (after discount)
+  status           String          @default("CONFIRMED") // PENDING | CONFIRMED | FAILED | EXPIRED | REFUNDED | CANCELLED | NEEDS_REFUND
+  expiresAt        DateTime? // seat hold for PENDING payments
+  platformFee      Int             @default(0) // PAISE kept by the platform (commission)
+  payoutAmount     Int             @default(0) // PAISE transferred to the client linked account
+  rzpOrderId       String?         @unique
+  rzpPaymentId     String?         @unique
+  rzpRefundId      String?
+  gatewayFee       Int             @default(0) // PAISE - Razorpay's exact fee (incl. GST), paid by the client
+  refundedAmount   Int             @default(0) // PAISE refunded so far (partial cancellations + full refunds)
+  rzpTransferId    String? // Route transfer to the client's linked account
+  transferStatus   String? // CREATING | CREATED | NO_ACCOUNT | FAILED
+  payoutHoldUntil  DateTime?
+  ticketsEmailedAt DateTime? // confirmation email with QR tickets sent
+  reminderSentAt   DateTime? // "see you tomorrow" reminder (with QR tickets) sent ~24h before the event
+  source           String? // where the customer came from: ?ref= / utm_source / referrer (instagram, whatsapp, ...); null = direct
+  emailError       String?
+  cancelRequests   CancelRequest[]
+  simulated        Boolean         @default(false) // dev-only booking without a real payment
+  comp             Boolean         @default(false) // complimentary pass issued by the owner (extra seats, not counted as sold)
+  compNote         String?
+  paidAt           DateTime?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @default(now()) @updatedAt
+  tickets          Ticket[]
+
+  @@index([status, expiresAt])
+}
+
+model Ticket {
+  id              String         @id @default(cuid())
+  code            String         @unique
+  bookingId       String
+  booking         Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  eventId         String
+  event           Event          @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  ticketTypeId    String
+  ticketType      TicketType     @relation(fields: [ticketTypeId], references: [id], onDelete: Cascade)
+  pricePaise      Int            @default(0) // what the guest actually paid for this ticket (after discount)
+  checkedInAt     DateTime?
+  checkedInBy     String? // name of the owner/staff who scanned it
+  cancelledAt     DateTime? // set when the ticket is refunded/cancelled
+  cancelRequestId String?
+  cancelRequest   CancelRequest? @relation(fields: [cancelRequestId], references: [id], onDelete: SetNull)
+  createdAt       DateTime       @default(now())
+}
+
+/// Staff accounts that can ONLY use the check-in scanner
+model ScannerUser {
+  id           String    @id @default(cuid())
+  name         String
+  username     String    @unique
+  passwordHash String
+  active       Boolean   @default(true)
+  tokenVersion Int       @default(0) // bumped on password reset/disable → old sessions stop working
+  allEvents    Boolean   @default(true) // false = only the events linked below
+  events       Event[]
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+}
+
+/// One line of a booking: N tickets of one type at a unit price
+model BookingItem {
+  id           String     @id @default(cuid())
+  bookingId    String
+  booking      Booking    @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  ticketTypeId String
+  ticketType   TicketType @relation(fields: [ticketTypeId], references: [id], onDelete: Cascade)
+  quantity     Int
+  unitPrice    Int // rupees
+}
+
+/// People waiting for a sold-out ticket type. Emailed in order when seats free up.
+model WaitlistEntry {
+  id           String     @id @default(cuid())
+  eventId      String
+  event        Event      @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  ticketTypeId String
+  ticketType   TicketType @relation(fields: [ticketTypeId], references: [id], onDelete: Cascade)
+  name         String
+  email        String
+  phone        String
+  quantity     Int        @default(1)
+  status       String     @default("WAITING") // WAITING | NOTIFIED | BOOKED | REMOVED
+  notifiedAt   DateTime?
+  createdAt    DateTime   @default(now())
+
+  @@unique([ticketTypeId, email])
+  @@index([ticketTypeId, status, createdAt])
+}
+
+/// Discount codes
+model Coupon {
+  id         String    @id @default(cuid())
+  code       String    @unique // stored UPPERCASE
+  type       String    @default("PERCENT") // PERCENT | FLAT
+  value      Int // percent (1-100) or rupees
+  eventId    String? // null = valid for every event
+  event      Event?    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  maxUses    Int? // null = unlimited
+  usedCount  Int       @default(0)
+  minTickets Int       @default(1)
+  startsAt   DateTime?
+  endsAt     DateTime?
+  active     Boolean   @default(true)
+  bookings   Booking[]
+  createdAt  DateTime  @default(now())
+}
+
+/// Customer request to cancel some tickets of a booking (approved/rejected by the owner)
+model CancelRequest {
+  id            String    @id @default(cuid())
+  bookingId     String
+  booking       Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  tickets       Ticket[]
+  reason        String?
+  status        String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  refundAmount  Int // PAISE to refund to the customer (50% of the cancelled tickets)
+  ownerNote     String?
+  rzpRefundId   String?
+  rzpReversalId String?
+  createdAt     DateTime  @default(now())
+  decidedAt     DateTime?
+
+  @@index([status])
+}
+
+/// Failed login attempts - used to lock out brute-force attacks
+model LoginAttempt {
+  id        String   @id @default(cuid())
+  key       String // ip|identifier
+  createdAt DateTime @default(now())
+
+  @@index([key, createdAt])
+}
+
+model ContactMessage {
+  id        String   @id @default(cuid())
+  kind      String   @default("ENQUIRY") // ENQUIRY (contact form) | CHANGE_REQUEST (client portal)
+  clientId  String?
+  eventId   String?
+  name      String
+  email     String
+  phone     String?
+  company   String?
+  message   String
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+/// Message the owner emailed to an event's ticket holders (time change, venue update...).
+model Broadcast {
+  id         String   @id @default(cuid())
+  eventId    String
+  event      Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  subject    String
+  message    String
+  audience   String // ALL | NOT_ARRIVED | TYPE:<ticketTypeId>
+  recipients Int      @default(0)
+  sent       Int      @default(0)
+  failed     Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  @@index([eventId, createdAt])
+}
+
+/// Who did what and when (money and access actions), shown on Admin → Activity. Kept for 1 year.
+model ActivityLog {
+  id          String   @id @default(cuid())
+  at          DateTime @default(now())
+  actor       String // "Owner", a scanner staff name, a client name, "Customer" or "System"
+  action      String // e.g. refund.booking, cancel.approve, event.cancel, staff.create, login.owner
+  summary     String
+  eventId     String?
+  targetId    String?
+  amountPaise Int?
+  ip          String?
+
+  @@index([at])
+  @@index([action, at])
+}
+
+/// Server errors, grouped by kind + message; the owner is emailed at most once per group per 15 minutes.
+model ErrorLog {
+  id        String    @id @default(cuid())
+  key       String    @unique // kind + short message
+  kind      String // payment | refund | transfer | email | webhook | server
+  message   String
+  detail    String?
+  count     Int       @default(1)
+  firstAt   DateTime  @default(now())
+  lastAt    DateTime  @default(now())
+  emailedAt DateTime?
+  resolved  Boolean   @default(false)
+
+  @@index([lastAt])
+}
